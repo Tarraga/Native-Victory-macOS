@@ -220,6 +220,20 @@ pub(crate) fn queue_wait(queue: This, fence: This, value: u64) {
     });
 }
 
+/// Runs `f` in the order of queue `queue`'s work (behind what it holds); at once without a host.
+pub(crate) fn queue_cpu_action(queue: This, f: Box<dyn FnOnce()>) {
+    let mut f = Some(f);
+    let done = with_title(|t| {
+        let _ = t.ensure_queue(queue as usize);
+        t.queue_action(queue as usize, f.take().expect("once"));
+    });
+    if done.is_none()
+        && let Some(f) = f.take()
+    {
+        f();
+    }
+}
+
 pub(crate) fn queue_released(queue: This) {
     with_title(|t| t.forget_queue(queue as usize));
 }
@@ -1045,7 +1059,7 @@ pub(crate) fn log_draw_counts(frame: u64) {
     let copies_recorded = COPIES[0].load(Ordering::Relaxed);
     let indirect = crate::list::indirect_dropped();
     let (r, heap_cleared) = with_title(|t| (t.host.backend.residency_counts(), t.host.cleared())).unwrap_or_default();
-    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, "native draws so far");
+    tracing::info!(frame, recorded, encoded, no_pipeline, no_texture, mesh, mesh_indirect, indirect, texture_copies = copies, copies_recorded, use_resource = r.use_resource, heap_resources = r.heap_resources, heap_entries = r.heap_entries, heap_allocations = r.heap_allocations, heap_set_mb = r.heap_set_bytes >> 20, heap_cleared, held_mappings = super::title::HELD_ACTIONS.load(Ordering::Relaxed), "native draws so far");
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("VICTORY_TRACE_SHADER_CACHE").is_some_and(|v| !v.is_empty() && v != "0")) {
         let (shaders_cached, shaders_translated) = crate::shader_cache::counts();

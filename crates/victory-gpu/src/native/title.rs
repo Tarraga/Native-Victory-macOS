@@ -186,7 +186,12 @@ pub struct Guessed<B: GraphicsBackend> {
 enum QueuedAction<B: PresentBackend> {
     Signal(Rc<B::Queue>, Rc<B::Fence>, u64),
     Present(Rc<B::Queue>, Rc<B::Surface>, Rc<B::Texture>),
+    /// CPU work in the queue's order (page mapping copies, [`Title::queue_action`]).
+    Run(Box<dyn FnOnce()>),
 }
+
+/// Queue actions held behind queue work so far ([`Title::queue_action`]), for the frame line.
+pub static HELD_ACTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct Title<B: PresentBackend> {
     pub host: NativeHost<B>,
@@ -377,6 +382,23 @@ impl<B: PresentBackend> Title<B> {
         self.pump();
     }
 
+    /// Runs `f` in queue `queue`'s order: behind the work the queue still holds, else now. A page
+    /// mapping copy is a queue operation on the console: done ahead of held work, that work
+    /// (prepared only when it is released) would read and write through the new mapping, into
+    /// pages the title may have given to something else by then.
+    pub fn queue_action(&mut self, queue: usize, f: Box<dyn FnOnce()>) {
+        if self.held.holds_work(queue) {
+            let n = self.next_action;
+            self.next_action += 1;
+            self.actions.insert(n, QueuedAction::Run(f));
+            self.held.push(queue, Item::Signal(n, 0));
+            HELD_ACTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.pump();
+        } else {
+            f();
+        }
+    }
+
     fn signal_gpu(&mut self, queue: usize, fence: usize, initial: u64, value: u64) {
         let (Ok(q), Ok(f)) = (self.queue(queue), self.fence(fence, initial)) else {
             return;
@@ -440,6 +462,12 @@ impl<B: PresentBackend> Title<B> {
                     if let Err(e) = host.execute(q, &[], &[], &[(&**f, *value)]) {
                         tracing::warn!(error = %e, "a held fence signal was not queued");
                     }
+                }
+                Some(QueuedAction::Run(_)) => {
+                    if let Some(QueuedAction::Run(f)) = actions.remove(&n) {
+                        f();
+                    }
+                    return true;
                 }
                 Some(QueuedAction::Present(queue, surface, texture)) => {
                     match host.backend.try_present(queue, surface, texture) {
@@ -593,6 +621,28 @@ mod scheduling_tests {
         assert_eq!(title.waiting.len(), 1);
         title.signal_cpu(20, 0, 1);
         assert!(title.waiting.is_empty());
+    }
+
+    /// A queue action (a page mapping copy) waits behind the work its queue holds, and runs at once
+    /// on a queue that holds nothing.
+    #[test]
+    fn a_queue_action_runs_behind_the_work_its_queue_holds() {
+        let Ok(metal) = Metal::new() else { return };
+        let mut title = Title::new(metal, Arc::new(PoolTable::default()));
+        title.ensure_queue(1).unwrap();
+        title.ensure_queue(2).unwrap();
+        title.wait_queue(1, 10, 0, 1);
+        let ran = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let note = |n: u32| {
+            let ran = ran.clone();
+            Box::new(move || ran.borrow_mut().push(n)) as Box<dyn FnOnce()>
+        };
+        title.queue_action(1, note(1));
+        title.queue_action(2, note(2));
+        assert_eq!(*ran.borrow(), [2], "the held queue's action waits");
+        title.signal_cpu(10, 0, 1);
+        assert_eq!(*ran.borrow(), [2, 1], "it runs once the queue reaches it");
+        assert!(!title.held.holds_work(1));
     }
 
     #[test]

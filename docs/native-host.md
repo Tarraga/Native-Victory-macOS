@@ -1309,6 +1309,10 @@ CPU hashing/detiling work. `Title::realize` and `Title::sync_keys` now exclude `
 from `watch`, `VICTORY_MAGENTA`, `unloaded`, and CPU detile/upload (test: `victory-gpu`
 `native::texture_tests::depth_textures_are_not_watched_or_uploaded_from_cpu_memory`).
 
+## Page mapping copies run in their queue's order
+
+`CopyPageMappingsBatchX` (queue slot 0xe8) maps pool pages into the title's tiled heap, and it is a queue operation: on the console it takes effect where it stands in the queue's work. It used to run at once on the CPU, ahead of any work the queue still held (behind a fence wait). That work is only encoded when it is released, so it would then have read and written through the new mapping, into pages the title may have handed to streamed resources since. On the native macOS host the copy is now an item of the queue like a held fence signal (`Title::queue_action`, `QueuedAction::Run`): the batches are copied out of the title's memory at the call and applied when the queue reaches them, or at once when the queue holds nothing. `held_mappings` on the frame line counts the copies that had to wait. Found while chasing corrupted streamed data in the tiled heap on a game run: one corrupted page had been unmapped and mapped again for another object by this call. That run's corruption had another cause (no copy coincided with held work, `held_mappings` stayed 0), so this ordering has not yet been seen to change a run; it follows D3D12's queue semantics. The D3D12 host still maps at once (the shortcut in `queue.rs`). Test: `title::scheduling_tests::a_queue_action_runs_behind_the_work_its_queue_holds`.
+
 ## Zero-count dispatches, draws and buffer blits
 
 D3D12 treats zero-sized dispatches (`Dispatch`, `DispatchX` with thread counts), draws with zero

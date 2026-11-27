@@ -842,10 +842,13 @@ const PAGE: u64 = 64 << 10;
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. Grand Theft Auto VI streams textures into pool pages
 /// and maps them into its tiled heap this way (title+0xf2c470, ranges of
-/// one constant page or of unmapped pages). Done at once.
+/// one constant page or of unmapped pages). It is a queue operation: on the
+/// native macOS host it runs in the queue's order, behind the work the queue
+/// still holds (`Title::queue_action`, `held_mappings` on the frame line).
 ///
-/// shortcut: done ahead of work the queue still holds (counted in the frame
-/// line); queue it as an item like Signal if that count is not 0.
+/// shortcut: on the D3D12 host it is done at once, ahead of work the queue
+/// still holds (counted in the frame line); queue it as an item like Signal
+/// if that count is not 0.
 extern "system" fn copy_page_mappings(
     this: This,
     count: u32,
@@ -864,27 +867,50 @@ extern "system" fn copy_page_mappings(
     if held().holds_work(this as usize) {
         account().mappings += 1;
     }
-    #[cfg(not(windows))]
-    let _ = this;
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // Copied out of the title's batches: on macOS they may be applied later.
+    let copy: Vec<(u64, Vec<(u32, u32, u32)>)> = batches
+        .into_iter()
+        .flatten()
+        .filter(|b| !b.ranges.is_null())
+        .map(|b| {
+            // SAFETY: each batch holds `count` ranges.
+            let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+            (b.destination, ranges.iter().map(|r| (r.kind, r.start, r.count)).collect())
+        })
+        .collect();
+    let apply = move || apply_page_mappings(map, &copy, pool, pool_pages);
+    #[cfg(target_os = "macos")]
+    crate::native::glue::queue_cpu_action(this, Box::new(apply));
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = this;
+        apply();
+    }
+    S_OK
+}
+
+/// The mappings of [`copy_page_mappings`]: per batch, its destination and its ranges (kind,
+/// first pool page, page count).
+fn apply_page_mappings(
+    map: crate::resource::PageMapper,
+    batches: &[(u64, Vec<(u32, u32, u32)>)],
+    pool: u64,
+    pool_pages: u32,
+) {
     let mut ok = true;
-    for b in batches.into_iter().flatten() {
-        if b.ranges.is_null() {
-            continue;
-        }
-        // SAFETY: each batch holds `count` ranges.
-        let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let mut at = b.destination;
-        for r in ranges {
-            let len = u64::from(r.count) * PAGE;
-            let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
-            let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
+    for (destination, ranges) in batches {
+        let mut at = *destination;
+        for &(kind, start, count) in ranges {
+            let len = u64::from(count) * PAGE;
+            let inside = |pages: u32| start.checked_add(pages).is_some_and(|e| e <= pool_pages);
+            let source = pool + u64::from(start) * PAGE;
+            ok &= match kind {
+                0 if inside(count) => map(at, source, len),
+                1 if inside(1) => (0..u64::from(count)).all(|k| map(at + k * PAGE, source, PAGE)),
                 2 => map(at, 0, len),
                 3 => true,
                 _ => false,
@@ -898,7 +924,6 @@ extern "system" fn copy_page_mappings(
             tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
         });
     }
-    S_OK
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
